@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# mstack-lit "<query>"  -> top works from OpenAlex, Europe PMC,
+#                          Semantic Scholar, and bioRxiv/medRxiv preprints.
+# Standard library only; no install needed.
+import sys, json, urllib.parse, urllib.request
+
+MAILTO = "moasommer@gmail.com"   # OpenAlex polite pool and contact
+
+
+def get(url, headers=None):
+    h = {"User-Agent": f"mstack ({MAILTO})"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def norm_doi(d):
+    if not d:
+        return None
+    return d.lower().replace("https://doi.org/", "").strip()
+
+
+def openalex(q, n=8):
+    u = ("https://api.openalex.org/works?search="
+         + urllib.parse.quote(q)
+         + f"&per-page={n}&mailto={MAILTO}")
+    for w in get(u).get("results", []):
+        yield {"source": "openalex",
+               "title": w.get("title"),
+               "year": w.get("publication_year"),
+               "cites": w.get("cited_by_count"),
+               "doi": norm_doi(w.get("doi")),
+               "id": w.get("doi") or w.get("id")}
+
+
+def europepmc(q, n=8):
+    u = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?query="
+         + urllib.parse.quote(q) + f"&format=json&pageSize={n}")
+    for w in get(u).get("resultList", {}).get("result", []):
+        yield {"source": "europepmc",
+               "title": w.get("title"),
+               "year": w.get("pubYear"),
+               "cites": w.get("citedByCount"),
+               "doi": norm_doi(w.get("doi")),
+               "id": w.get("doi") or w.get("id")}
+
+
+def semantic_scholar(q, n=8):
+    # No API key needed for light use; add header {"x-api-key": KEY} if you get one.
+    u = ("https://api.semanticscholar.org/graph/v1/paper/search?query="
+         + urllib.parse.quote(q)
+         + f"&limit={n}&fields=title,year,citationCount,externalIds,venue")
+    for w in get(u).get("data", []):
+        doi = (w.get("externalIds") or {}).get("DOI")
+        yield {"source": "semanticscholar",
+               "title": w.get("title"),
+               "year": w.get("year"),
+               "cites": w.get("citationCount"),
+               "venue": w.get("venue"),
+               "doi": norm_doi(doi),
+               "id": doi or w.get("paperId")}
+
+
+def biorxiv(q, n=8):
+    # bioRxiv's own API is date/DOI-based, not keyword-searchable, so route
+    # preprint search through Europe PMC (SRC:PPR) and keep the bioRxiv/medRxiv
+    # ones: their DOIs use the 10.1101 prefix.
+    u = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?query="
+         + urllib.parse.quote(q + " AND SRC:PPR")
+         + f"&format=json&pageSize={n * 3}")
+    count = 0
+    for w in get(u).get("resultList", {}).get("result", []):
+        doi = norm_doi(w.get("doi"))
+        if not doi or not doi.startswith("10.1101"):
+            continue
+        yield {"source": "biorxiv/medrxiv",
+               "title": w.get("title"),
+               "year": w.get("pubYear"),
+               "cites": w.get("citedByCount"),
+               "doi": doi,
+               "id": w.get("doi") or w.get("id")}
+        count += 1
+        if count >= n:
+            break
+
+
+def openalex_groups(q, n=50):
+    # Aggregate authors and institutions across the top works for a query,
+    # giving a data-driven view of who is active in the space.
+    u = ("https://api.openalex.org/works?search="
+         + urllib.parse.quote(q)
+         + f"&per-page={n}&mailto={MAILTO}")
+    works = get(u).get("results", [])
+    authors, insts = {}, {}
+    for w in works:
+        c = w.get("cited_by_count") or 0
+        for a in (w.get("authorships") or []):
+            name = (a.get("author") or {}).get("display_name")
+            inst_names = [i.get("display_name") for i in (a.get("institutions") or []) if i.get("display_name")]
+            if name:
+                d = authors.setdefault(name, {"name": name, "works": 0, "cites": 0, "institutions": set()})
+                d["works"] += 1
+                d["cites"] += c
+                d["institutions"].update(inst_names)
+            for iname in inst_names:
+                di = insts.setdefault(iname, {"institution": iname, "works": 0, "cites": 0})
+                di["works"] += 1
+                di["cites"] += c
+
+    def top(d, k):
+        rows = sorted(d.values(), key=lambda r: (r["works"], r["cites"]), reverse=True)[:k]
+        for r in rows:
+            if isinstance(r.get("institutions"), set):
+                r["institutions"] = sorted(r["institutions"])
+        return rows
+
+    return {"query": q, "works_scanned": len(works),
+            "top_authors": top(authors, 15),
+            "top_institutions": top(insts, 15)}
+
+
+def dedupe(rows):
+    seen, out = set(), []
+    for r in rows:
+        key = r.get("doi") or (r.get("title") or "").lower()
+        if not key:
+            out.append(r)
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    groups_mode = False
+    if args and args[0] == "--groups":
+        groups_mode = True
+        args = args[1:]
+    q = " ".join(args).strip()
+    if not q:
+        print('usage: mstack-lit [--groups] "<query>"', file=sys.stderr)
+        sys.exit(1)
+    if groups_mode:
+        try:
+            print(json.dumps(openalex_groups(q), indent=2, ensure_ascii=False))
+        except Exception as e:
+            print(json.dumps({"source": "openalex_groups", "error": str(e)}, indent=2))
+        sys.exit(0)
+    rows = []
+    for fn in (openalex, europepmc, semantic_scholar, biorxiv):
+        try:
+            rows.extend(fn(q))
+        except Exception as e:
+            rows.append({"source": fn.__name__, "error": str(e)})
+    print(json.dumps(dedupe(rows), indent=2, ensure_ascii=False))

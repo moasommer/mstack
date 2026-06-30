@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use mstack, please cite it as below."
+title: "mstack: a research-project design system for PhD students and postdocs"
+abstract: >-
+  mstack is a set of skills for Claude Code that guides researchers through
+  choosing, pressure-testing, and planning a research project: framing a sharp
+  question, confirming familiarity with the literature, mapping competing groups,
+  designing well-controlled experiments that fit the available time, and writing
+  a full project plan. It is grounded in Uri Alon's "How To Choose a Good
+  Scientific Problem".
+type: software
+authors:
+  - family-names: Sommer
+    given-names: Morten
+    email: moasommer@gmail.com
+    affiliation: Technical University of Denmark (DTU)
+repository-code: "https://github.com/moasommer/mstack"
+url: "https://github.com/moasommer/mstack"
+license: MIT
+version: 0.2.0
+date-released: "2026-06-30"
+keywords:
+  - research methodology
+  - project planning
+  - PhD training
+  - scientific problem choice
+  - Claude Code
+references:
+  - type: article
+    title: "How To Choose a Good Scientific Problem"
+    authors:
+      - family-names: Alon
+        given-names: Uri
+    journal: "Molecular Cell"
+    volume: 35
+    year: 2009
+    doi: "10.1016/j.molcel.2009.09.013"

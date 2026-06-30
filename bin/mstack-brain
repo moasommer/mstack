@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# mstack-brain — manage the mstack personal folder and per-project memory.
+#
+# mstack keeps every project in one personal folder (the "home"), chosen at
+# install. Each project is a subfolder under <home>/projects/<slug>/ holding the
+# project brain. Optional lab/centre strategy documents live in <home>/strategy/.
+#
+#   mstack-brain init-home [path]      set the personal folder
+#   mstack-brain home                  print the personal folder
+#   mstack-brain new "<name>"          create a project and make it active
+#   mstack-brain list                  list projects (* = active)
+#   mstack-brain status                show gate progress for every project
+#   mstack-brain use <slug>            switch active project
+#   mstack-brain active                print active project slug
+#   mstack-brain path                  print active project folder
+#   mstack-brain load                  print active project state
+#   mstack-brain decide "<text>"       log a decision
+#   mstack-brain kill "<exp>" "<why>"  record a killed experiment
+#   mstack-brain strategy              print lab/centre strategy docs (if any)
+#   mstack-brain portfolio             print the project comparison/ranking
+set -euo pipefail
+
+CONFIG="$HOME/.mstack/config"
+
+mstack_home() {
+  if [ -n "${MSTACK_HOME:-}" ]; then echo "$MSTACK_HOME"; return; fi
+  if [ -f "$CONFIG" ]; then
+    local h; h=$(grep -E '^home=' "$CONFIG" 2>/dev/null | head -1 | cut -d= -f2- || true)
+    if [ -n "$h" ]; then echo "$h"; return; fi
+  fi
+  echo "$HOME/mstack"
+}
+
+HOME_DIR="$(mstack_home)"
+PROJECTS="$HOME_DIR/projects"
+STRATEGY="$HOME_DIR/strategy"
+ACTIVE_FILE="$HOME_DIR/.active"
+
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+jescape() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
+slugify() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//'; }
+
+ensure_home() { mkdir -p "$PROJECTS" "$STRATEGY"; }
+active_slug() { [ -f "$ACTIVE_FILE" ] && cat "$ACTIVE_FILE" || true; }
+
+project_dir() {
+  local slug; slug="$(active_slug)"
+  [ -n "$slug" ] || return 1
+  echo "$PROJECTS/$slug"
+}
+
+ensure_brain() {
+  local dir="$1"
+  mkdir -p "$dir"
+  if [ ! -f "$dir/project.md" ]; then
+    cat > "$dir/project.md" <<'EOF'
+# Project brain
+
+## Career stage
+(unknown)
+
+## Time budget
+(unknown)
+
+## Question
+(not yet framed — run mstack-frame-question)
+
+## Significance
+(not yet assessed — run mstack-significance-gate)
+
+## Communication framings
+(not yet written — run mstack-communicate)
+EOF
+  fi
+  touch "$dir/decisions.jsonl" "$dir/killed-experiments.jsonl"
+  [ -f "$dir/lit-map.md" ]       || echo "# Literature map" > "$dir/lit-map.md"
+  [ -f "$dir/group-map.md" ]     || echo "# Group map" > "$dir/group-map.md"
+  [ -f "$dir/cloud-journal.md" ] || echo "# Cloud journal" > "$dir/cloud-journal.md"
+}
+
+verb="${1:-load}"
+case "$verb" in
+  init-home)
+    target="${2:-$HOME_DIR}"
+    target="${target/#\~/$HOME}"
+    mkdir -p "$HOME/.mstack" "$target/projects" "$target/strategy"
+    printf 'home=%s\n' "$target" > "$CONFIG"
+    echo "mstack home set to: $target"
+    ;;
+  home)
+    echo "$HOME_DIR"
+    ;;
+  new)
+    ensure_home
+    name="${2:-}"
+    [ -n "$name" ] || { echo "usage: mstack-brain new \"<project name>\"" >&2; exit 1; }
+    slug="$(slugify "$name")"
+    [ -n "$slug" ] || { echo "could not derive a slug from: $name" >&2; exit 1; }
+    dir="$PROJECTS/$slug"
+    ensure_brain "$dir"
+    printf '%s\n' "$name" > "$dir/.name"
+    echo "$slug" > "$ACTIVE_FILE"
+    echo "Created and switched to project: $name [$slug]"
+    echo "$dir"
+    ;;
+  list)
+    ensure_home
+    a="$(active_slug)"
+    found=0
+    if [ -d "$PROJECTS" ]; then
+      for d in "$PROJECTS"/*/; do
+        [ -d "$d" ] || continue
+        found=1
+        s="$(basename "$d")"
+        nm=$(cat "$d/.name" 2>/dev/null || echo "$s")
+        q=$(grep -A1 '^## Question' "$d/project.md" 2>/dev/null | tail -1 || true)
+        mark=" "; [ "$s" = "$a" ] && mark="*"
+        printf "%s %-28s %s\n" "$mark" "$nm" "$q"
+      done
+    fi
+    [ "$found" = "1" ] || echo "(no projects yet — create one with: mstack-brain new \"<name>\")"
+    ;;
+  status)
+    ensure_home
+    a="$(active_slug)"
+    gates="frame-question significance-gate lit-landscape map-groups define-project design-experiments experiment-gate communicate project-plan"
+    found=0
+    for d in "$PROJECTS"/*/; do
+      [ -d "$d" ] || continue
+      found=1
+      s="$(basename "$d")"
+      nm=$(cat "$d/.name" 2>/dev/null || echo "$s")
+      mark=" "; [ "$s" = "$a" ] && mark="*"
+      echo "$mark $nm [$s]"
+      dec="$d/decisions.jsonl"
+      done_count=0
+      for g in $gates; do
+        if grep -Fq "\"decision\":\"$g" "$dec" 2>/dev/null; then
+          echo "    [x] $g"; done_count=$((done_count+1))
+        else
+          echo "    [ ] $g"
+        fi
+      done
+      echo "    ($done_count/9 steps complete)"
+    done
+    [ "$found" = "1" ] || echo "(no projects yet)"
+    ;;
+  use)
+    ensure_home
+    slug="${2:-}"
+    [ -d "$PROJECTS/$slug" ] || { echo "no such project: $slug (see: mstack-brain list)" >&2; exit 1; }
+    echo "$slug" > "$ACTIVE_FILE"
+    echo "Active project: $slug"
+    ;;
+  active)
+    s="$(active_slug)"; [ -n "$s" ] && echo "$s" || echo "(no active project)"
+    ;;
+  path)
+    d="$(project_dir)" || { echo "(no active project — run: mstack-brain new \"<name>\")" >&2; exit 1; }
+    echo "$d"
+    ;;
+  load)
+    d="$(project_dir)" || { echo "No active project. Create one with: mstack-brain new \"<name>\""; exit 0; }
+    ensure_brain "$d"
+    nm=$(cat "$d/.name" 2>/dev/null || basename "$d")
+    echo "=== ACTIVE PROJECT: $nm [$(active_slug)] ($d) ==="
+    cat "$d/project.md"
+    echo; echo "=== RECENT DECISIONS (last 10) ==="; tail -n 10 "$d/decisions.jsonl" 2>/dev/null || true
+    echo; echo "=== KILLED EXPERIMENTS ==="; cat "$d/killed-experiments.jsonl" 2>/dev/null || true
+    ;;
+  decide)
+    d="$(project_dir)" || { echo "No active project." >&2; exit 1; }
+    ensure_brain "$d"; shift; text="${*:-}"
+    [ -n "$text" ] || { echo "usage: mstack-brain decide \"<text>\"" >&2; exit 1; }
+    printf '{"ts":"%s","decision":%s}\n' "$(ts)" "$(jescape "$text")" >> "$d/decisions.jsonl"
+    echo "Logged decision."
+    ;;
+  kill)
+    d="$(project_dir)" || { echo "No active project." >&2; exit 1; }
+    ensure_brain "$d"; exp="${2:-}"; reason="${3:-}"
+    [ -n "$exp" ] || { echo "usage: mstack-brain kill \"<experiment>\" \"<reason>\"" >&2; exit 1; }
+    printf '{"ts":"%s","experiment":%s,"reason":%s}\n' "$(ts)" "$(jescape "$exp")" "$(jescape "$reason")" >> "$d/killed-experiments.jsonl"
+    echo "Logged killed experiment."
+    ;;
+  strategy)
+    ensure_home
+    if ls "$STRATEGY"/* >/dev/null 2>&1; then
+      echo "=== LAB / CENTRE STRATEGY DOCUMENTS ($STRATEGY) ==="
+      for f in "$STRATEGY"/*; do
+        [ -f "$f" ] || continue
+        echo "--- $(basename "$f") ---"
+        case "$f" in
+          *.md|*.txt|*.markdown) cat "$f" ;;
+          *) echo "(non-text file — read it directly with your tools: $f)" ;;
+        esac
+      done
+    else
+      echo "(no strategy documents in $STRATEGY)"
+    fi
+    ;;
+  portfolio)
+    ensure_home
+    [ -f "$HOME_DIR/portfolio.md" ] && cat "$HOME_DIR/portfolio.md" || echo "(no portfolio yet — run mstack-compare)"
+    ;;
+  *)
+    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+    ;;
+esac
